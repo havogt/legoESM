@@ -586,8 +586,11 @@ def build_icon4py_experiment_config(cfg):
     icon = cfg.icon
     if icon is None:
         raise ValueError("the ICON lane needs ExperimentConfig.icon")
-    if cfg.ic != "icon_jablonowski_williamson":
-        raise ValueError(f"ic={cfg.ic!r}: the ICON lane has ic='icon_jablonowski_williamson' only")
+    # the column lane initialises from JW, then replaces the state with the DCMIP-2016 one
+    if not (cfg.ic == "icon_jablonowski_williamson"
+            or (cfg.ic == "dcmip2016_baroclinic_wave" and cfg.dycore.column_lane)):
+        raise ValueError(f"ic={cfg.ic!r}: the ICON lane has ic='icon_jablonowski_williamson', and "
+                         "the ICON column lane also 'dcmip2016_baroclinic_wave'")
     for block, (key, value) in _ICON_PHYSICS_FAMILIES.items():
         selected = getattr(cfg, key) == value
         if selected != (getattr(icon, block) is not None):

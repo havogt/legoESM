@@ -36,3 +36,17 @@ def test_both_lanes_start_from_the_same_state(tmp_path):
     mpas.validate_strict()
     for cfg in (icon, mpas):
         assert (cfg.ic, cfg.rh_init, cfg.topography) == ("dcmip2016_baroclinic_wave", 0.7, "flat")
+
+
+def test_the_icon_lane_builds_icon4pys_experiment_from_the_dcmip2016_state(tmp_path):
+    import pytest
+
+    pytest.importorskip("icon4py.model.driver.jax_api")
+    from legoesm.atmosphere.dynamics.gcm import icon4py_jax
+
+    cfg = icon_column_aquaplanet.build_config("grid.nc", tmp_path, 1, "icon")
+    cfg.validate_strict()
+    icon4py_jax.build_icon4py_experiment_config(cfg)
+    not_column = cfg._replace(dycore=cfg.dycore._replace(column_lane=False))
+    with pytest.raises(ValueError, match="dcmip2016_baroclinic_wave"):
+        icon4py_jax.build_icon4py_experiment_config(not_column)
