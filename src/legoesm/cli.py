@@ -35,6 +35,10 @@ def main():
     # --- run command ---
     run_parser = subparsers.add_parser("run", help="Run a simulation from config")
     run_parser.add_argument("config", help="Path to YAML configuration file")
+    run_parser.add_argument(
+        "--set", dest="overrides", action="append", default=[], metavar="KEY=VALUE",
+        help="Override one config key by dot path (repeatable), e.g. "
+             "--set grid.grid_file=/path/to/grid.nc; VALUE is parsed as YAML.")
 
     # --- test command ---
     test_parser = subparsers.add_parser("test", help="Run standard test cases")
@@ -132,6 +136,19 @@ def cmd_wizard(args):
     sys.exit(wizard.main())
 
 
+def apply_overrides(config, overrides) -> None:
+    """Apply ``KEY=VALUE`` overrides (dot paths, YAML-parsed values) to a Config."""
+    import yaml
+
+    for item in overrides:
+        key, sep, raw = item.partition("=")
+        if not sep or not key or any(not part for part in key.split(".")):
+            raise ValueError(f"--set expects KEY=VALUE with a dot-path KEY, got {item!r}")
+        value = yaml.safe_load(raw)
+        config.set(key, value)
+        logger.info(f"  --set {key} = {value!r}")
+
+
 def cmd_run(args):
     """Run a simulation from a config file."""
     from legoesm.config import Config
@@ -144,19 +161,35 @@ def cmd_run(args):
 
     try:
         config = Config.from_yaml(args.config)
+        apply_overrides(config, getattr(args, "overrides", []))
+        if (config.get("atmosphere.discretization") == "icon"
+                and config.get("hardware.parallelism.distributed")
+                and config.get("atmosphere.icon_spmd")):
+            # icon4py's jax.distributed must start before legoESM's driver modules,
+            # some of which touch a JAX backend when imported
+            import mpi4py
+            mpi4py.rc.thread_level = "multiple"
+            from mpi4py import MPI
+            if MPI.COMM_WORLD.size > 1:
+                from icon4py.model.driver import jax_utils
+                jax_utils.initialize_distributed(MPI.COMM_WORLD)
 
         # --- Runtime bootstrap (before any JAX-heavy imports) ---
-        from legoesm.runtime import bootstrap_from_yaml_config
-        rc = bootstrap_from_yaml_config(config)
-
         logger.info(f"legoESM v{__version__} | Loaded config from {args.config}")
         logger.info(f"  Model: {config.get('model.name')}")
-        logger.info(f"  Grid: {config.get('grid.type')} C{config.get('grid.resolution')}")
         logger.info(f"  Duration: {config.get('time.duration_hours')} hours")
-        logger.info(f"  Backend: {rc.backend}")
-        logger.info(f"  Devices: {rc.device_config.n_devices}")
-        logger.info(f"  Distributed: {rc.distributed}")
-        logger.info(f"  Precision: {rc.precision}")
+        if config.get("atmosphere.discretization") == "icon":
+            # icon4py sets up JAX itself: on several ranks its jax.distributed.initialize
+            # must run before anything touches a JAX backend
+            logger.info("  ICON lane: legoESM's runtime bootstrap is skipped")
+        else:
+            from legoesm.runtime import bootstrap_from_yaml_config
+            rc = bootstrap_from_yaml_config(config)
+            logger.info(f"  Grid: {config.get('grid.type')} C{config.get('grid.resolution')}")
+            logger.info(f"  Backend: {rc.backend}")
+            logger.info(f"  Devices: {rc.device_config.n_devices}")
+            logger.info(f"  Distributed: {rc.distributed}")
+            logger.info(f"  Precision: {rc.precision}")
 
         # Now safe to import JAX-heavy model code.
         from legoesm.driver.model_driver import ModelDriver

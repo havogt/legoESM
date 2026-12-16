@@ -133,6 +133,9 @@ def _slice_grid_info_to_rank(grid_info, layout, n_tile, global_ncol):
     return tuple(grid_info[int(g)]._replace(p=k + 1) for k, g in enumerate(lidx))
 
 
+from legoesm.driver.radiation_forcing import radiation_forcing_on_columns  # noqa: E402
+
+
 def _gather_flat_columns(local_arr, layout, n_tile, root_only=False):
     """Inverse of :func:`_scatter_flat_columns` — gather a rank-local
     flattened-column array ``(n_local*n*n, ...)`` back to the global
@@ -1916,10 +1919,13 @@ class ModelDriver:
         # hydrostatic lane carries its native face winds between steps.
         self._persistent_cgrid = False
         self.tracers: dict[str, jax.Array] = {}
+        # the ICON lane's tracers are icon4py's own; legoESM's registry stays empty there
+        _registry_scheme = ("none" if config.dycore.discretization == "icon"
+                            and not config.dycore.column_lane else config.microphysics)
         self.tracer_registry: TracerRegistry = moisture_registry_for(
-            config.microphysics, registry_scheme_config(config))
+            _registry_scheme, registry_scheme_config(config))
         validate_microphysics_tracer_slots(
-            config.microphysics,
+            _registry_scheme,
             self.tracer_registry.n_tracers,
             context="ModelDriver tracer registry",
             scheme_config=registry_scheme_config(config),
@@ -2725,6 +2731,9 @@ class ModelDriver:
         self._reject_shallow_water_unrunnable()
         # Strict validation — abort early on invalid parameters
         self.config.validate_strict()
+        if self.config.dycore.discretization == "icon" and not self.config.dycore.column_lane:
+            self._setup_icon()
+            return
         # Bootstrap runtime: precision, backend, devices, and (optionally) MPI.
         # This is the canonical single entry point — handles everything before
         # any JAX array creation.
@@ -2950,6 +2959,8 @@ class ModelDriver:
             self._fv3_duo_bundle = create_fv3_duo_grid(gc.resolution)
             bnd = self._fv3_duo_bundle
             self.grid = build_duo_column_mesh(bnd.ctx_np, bnd.n, bnd.ng)
+        elif gc.grid_type == "icon":
+            self.grid = create_grid("icon", grid_file=gc.grid_file)
         else:
             # cubed_sphere / gaussian / mpas.  mpas keeps the driver's
             # 50-iteration Lloyd relaxation default; unknown grid types raise
@@ -3468,7 +3479,8 @@ class ModelDriver:
             "nonhydrostatic": "compressible",
         }
         cfl_model = model_type_map.get(dc.model_type, "primitive_eq")
-        dt_safe = cfl_check_and_adjust(
+        # ICON's time step is its own (dtime with its fixed dynamical substeps): never adjusted
+        dt_safe = dc.dt if gc.grid_type == "icon" else cfl_check_and_adjust(
             dc.dt, gc.resolution, model_type=cfl_model,
             radius=getattr(self.grid, 'radius', constants.R_earth),
             grid_type=gc.grid_type,
@@ -3736,6 +3748,11 @@ class ModelDriver:
             self.state = held_suarez_init_mpas(
                 self.grid, self.sigma, T_init=cfg.T_init,
             )
+            if cfg.ic == "dcmip2016_baroclinic_wave":
+                from legoesm.atmosphere.forcing.idealized.baroclinic_wave import (
+                    baroclinic_wave_init_mpas)
+
+                self.state = baroclinic_wave_init_mpas(self.grid, self.sigma, perturbed=True)
             if jnp.any(self._phis_data != 0):
                 self.state = self.state._replace(
                     phis=self.state.phis.replace(data=self._phis_data),
@@ -3795,10 +3812,11 @@ class ModelDriver:
             # mismatched pressure grid -- the same ``pressure_at_full`` every
             # physics bridge and the driver now use (sigma-pressure ratchet:
             # tests/test_no_sigma_pressure_reimpl.py).
+            from legoesm.thermo import initial_water_vapour
+
             p_full_init = self.sigma.pressure_at_full(self.state.p_s.data)
-            q_sat_init = saturation_mixing_ratio(self.state.T.data, p_full_init)
-            self.tracers["q_v"] = cfg.rh_init * q_sat_init * self.sigma.sigma_full ** 2
-            self.tracers["q_v"] = jnp.minimum(self.tracers["q_v"], q_sat_init)
+            self.tracers["q_v"] = initial_water_vapour(
+                self.state.T.data, p_full_init, self.sigma.sigma_full, cfg.rh_init)
 
             # Fuse the two diagnostic means into one host transfer.
             _stats = jnp.stack([
@@ -4109,8 +4127,14 @@ class ModelDriver:
 
     def _create_physics(self) -> None:
         """Build the physics pipeline."""
+        sigma = self.sigma
+        if self.config.dycore.discretization == "icon":
+            # the column loop's physics takes each step's column pressures; the pipeline's
+            # own pressure methods must not run on this lane
+            from legoesm.grids.column_pressures import NoSigmaCoordinate
+            sigma = NoSigmaCoordinate(self.sigma.n_levels)
         self.physics = build_physics_pipeline(
-            self.grid, self.sigma, self.config,
+            self.grid, sigma, self.config,
             spacing_grid=self._coeff_grid())
         rad_str = self.config.radiation or "none"
         conv_str = self.config.convection or "none"
@@ -5445,13 +5469,8 @@ class ModelDriver:
         """Pre-compute ozone/aerosol/GHG fields outside JIT boundary.
 
         ``lon`` [rad] matches ``lat``; None -> :meth:`_owned_lon` (the layout
-        of :meth:`_owned_p_s_and_lat`, which every caller but spectral uses)."""
-        from legoesm.forcing.external import get_ozone_at_time
-        from legoesm.forcing.surface_utils import (
-            aerosol_layer_fields,
-            stratospheric_layer_weight,
-        )
-
+        of :meth:`_owned_p_s_and_lat`, which every caller but spectral uses).
+        The pressure-level work is :func:`radiation_forcing_on_columns`."""
         nlev = self.sigma.sigma_full.shape[0]
         shape_2d = p_s.shape
         ncol = int(np.prod(np.array(shape_2d)))
@@ -5461,112 +5480,39 @@ class ModelDriver:
         p_full_col = p_full.reshape(ncol, nlev)
         p_half_col = p_half.reshape(ncol, nlev + 1)
         lat_col = lat.reshape(ncol)
-        # Ozone is evaluated on the model levels PLUS 16 midpoints of equal
-        # pressure sub-layers above the model top (0 < p < p_top); their mean
-        # is the overhead column-mean VMR for the RRTMGP overhead layer
-        # (RRTMGPConfig.overhead_layer; unused when that is off).  The inline sources other than
-        # "mls" are pointwise in p, so the model-level values are unchanged;
-        # "mls" (gSAM layer means) is handled from the interfaces below.
-        _p_o3 = jnp.concatenate([
-            p_full_col,
-            p_half_col[:, :1] * ((jnp.arange(16) + 0.5) / 16.0),
-        ], axis=1)
-
         # Volcanic aerosol is cut at each column's WMO lapse-rate tropopause
         # diagnosed from T at this precompute (the same state snapshot as
         # ``p_s``; callers refresh daily).  ``temp`` defaults to the state's
         # grid-point T; absent or off the ``p_s`` grid -> climatological
         # tropopause.  Only when volcanic aerosol can be on (config-uniform,
         # so the SPMD gather in ``_owned_temp`` stays collective).
-        w_strat = None
+        temp_col = None
         if self._aerosol_active or self._aerosol_lw_active:
             if temp is None:
                 temp = self._owned_temp()
-            temp_col = None
             if temp is not None and tuple(temp.shape) == tuple(p_full.shape):
                 temp_col = jnp.asarray(temp).reshape(ncol, nlev)
-            w_strat = stratospheric_layer_weight(
-                p_half_col, lat_col, p_full_col, temp_col)
-
-        if self._ozone_ext_active:
-            o3_vmr = jnp.asarray(get_ozone_at_time(
-                self._ozone_ext_config, day,
-                lat_grid=lat_col, p_grid=_p_o3,
-            ))
-        else:
-            # External ozone forcing inactive — build the inline profile
-            # HERE so the radiation JIT signature stays stable (it always
-            # sees a real array).  Previously ``o3_vmr`` was initialised to
-            # zeros and threaded into the solver, which then clipped it to
-            # 1e-10 and effectively disabled stratospheric ozone heating
-            # (audit 2026-05-12 HIGH #3).
-            #
-            # Honor ``cfg.ozone_source`` (2026-07-21 audit): this precomputed
-            # array reaches the compiled radiation as ``o3_vmr_override``,
-            # which takes precedence over the backend's own
-            # ``_compute_ozone_vmr`` — so building only the "standard"
-            # profile here silently ignored ``--ozone-source analytical``/
-            # ``none`` on the cd-grid/latlon pipeline while MPAS/spectral
-            # honored them (grid-dependent physics from the same config).
-            # Reuse the backend's dispatcher for exact parity.
-            from legoesm.atmosphere.physics.radiation.integration import (
-                compute_ozone_vmr as _compute_ozone_vmr,
-            )
-            from legoesm.atmosphere.physics.radiation.config import (
-                OzoneProfileConfig,
-            )
-            if self.config.ozone_source == "mls":
-                # gSAM layer means are not pointwise in p: evaluate them on the
-                # model interfaces; the overhead layer takes gSAM's own extra
-                # layer above the model top (p_top to min(1e-4 hPa, p_top/8)).
-                # With p_top = 0 there is no overhead layer: it keeps the top
-                # model layer's value, and the extra layer's 0/0 is never formed
-                # (p_top replaced by 1 Pa only inside that branch).
-                from legoesm.atmosphere.physics.radiation.ozone_mls import (
-                    mls_ozone_layer_vmr,
-                )
-                _lay = _compute_ozone_vmr(
-                    p_full_col, lat_col, OzoneProfileConfig(source="mls"),
-                    p_half=p_half_col,
-                )
-                _ptop = p_half_col[:, 0]
-                _ph_safe = p_half_col.at[:, 0].set(jnp.where(_ptop > 0.0, _ptop, 1.0))
-                _above = jnp.where(_ptop > 0.0, mls_ozone_layer_vmr(_ph_safe)[1],
-                                   _lay[:, 0])
-                _o3_inline = jnp.concatenate(
-                    [_lay, jnp.broadcast_to(_above[:, None], (ncol, _p_o3.shape[1] - nlev))],
-                    axis=1)
-            else:
-                _o3_inline = _compute_ozone_vmr(
-                    _p_o3, lat_col,
-                    OzoneProfileConfig(source=self.config.ozone_source),
-                )
-            if _o3_inline is None:
-                # source="standard": the backend contract is o3_vmr=None →
-                # its built-in US Std Atm 1976 fit; materialize the same
-                # profile for the stable-signature override path.
-                from legoesm.atmosphere.physics.radiation.rrtmgp.rrtmgp import (
-                    standard_o3_profile,
-                )
-                _o3_inline = standard_o3_profile(_p_o3)
-            o3_vmr = jnp.asarray(_o3_inline).astype(p_s.dtype)
-        self._o3_top_vmr = jnp.mean(o3_vmr[:, nlev:], axis=1)
-        o3_vmr = o3_vmr[:, :nlev]
-
         # Radiation and the droplet proxy read the aerosol at each column's
         # own longitude, as CAM's prescribed aerosol reaches radiation
         # (tracer_data.F90 bilinear lon/lat lininterp).
         lon_col = (jnp.asarray(self._owned_lon() if lon is None else lon)
                    .reshape(ncol) if self._aerosol_active else None)
-        aerosol_od, _ccn_aod, self._aerosol_lw_od = aerosol_layer_fields(
-            self._aerosol_config, day, lat_col, p_half_col, w_strat,
-            active=self._aerosol_active, lw_active=self._aerosol_lw_active,
-            dtype=p_s.dtype, lon_col=lon_col)
-        if _ccn_aod is not None:
-            self._aerosol_ccn_aod = _ccn_aod
+        forcing = radiation_forcing_on_columns(
+            day, p_full_col, p_half_col, lat_col, lon_col, temp_col,
+            ozone_ext_config=self._ozone_ext_config if self._ozone_ext_active else None,
+            ozone_source=self.config.ozone_source,
+            aerosol_config=self._aerosol_config,
+            aerosol_active=self._aerosol_active,
+            aerosol_lw_active=self._aerosol_lw_active,
+            dtype=p_s.dtype,
+        )
+        self._o3_top_vmr = forcing.o3_top_vmr
+        self._aerosol_lw_od = forcing.aerosol_lw_od
+        if forcing.aerosol_ccn_aod is not None:
+            self._aerosol_ccn_aod = forcing.aerosol_ccn_aod
 
         ghg_vmr = self.radiation_ghg_vmr(day)
-        return o3_vmr, aerosol_od, ghg_vmr
+        return forcing.o3_vmr, forcing.aerosol_od, ghg_vmr
 
     def radiation_ghg_vmr(self, day):
         """GHG mole fractions radiation uses on ``day`` (None = fixed config gases)."""
@@ -5672,11 +5618,17 @@ class ModelDriver:
                 cam6_rhminis=getattr(self.config, "cloud_cam6_rhminis", None),
                 cam6_rhmaxis=getattr(self.config, "cloud_cam6_rhmaxis", None),
             )
+        diag_sigma = self.sigma
+        if self.config.dycore.discretization == "icon":
+            # no pressure-level diagnostics on the ICON column lane yet (they would need each
+            # step's column pressures): sized from the stand-in, its pressures refuse
+            from legoesm.grids.column_pressures import NoSigmaCoordinate
+            diag_sigma = NoSigmaCoordinate(self.sigma.n_levels)
         self.diagnostics = DiagnosticCollector(
             nlev=self.config.grid.nlev,
-            sigma_full=self.sigma.sigma_full,
-            vcoord=self.sigma,
-            dsigma=self.sigma.dsigma,
+            sigma_full=diag_sigma.sigma_full,
+            vcoord=diag_sigma,
+            dsigma=diag_sigma.dsigma,
             experiment_id=self.config.experiment or "amip",
             monthly_means=self.config.output.monthly_means,
             cmip_output=self.config.output.cmip_output,
@@ -5989,6 +5941,9 @@ class ModelDriver:
     def _create_friction(self) -> None:
         """Precompute Rayleigh friction decay factors."""
         cfg = self.config
+        if cfg.dycore.discretization == "icon":
+            # ICON damps and diffuses in its own dycore; the column loop reads none of these
+            return
         DT = cfg.dycore.dt
         sigma_full = self.sigma.sigma_full
 
@@ -9903,6 +9858,97 @@ class ModelDriver:
         self._save_cmor_accumulator_sidecar(day)
         sys.exit(0)
 
+    def _setup_icon(self) -> None:
+        """The ICON lane's setup: icon4py builds its grid, state and physics from the config.
+
+        legoESM's runtime bootstrap is skipped: on several ranks icon4py's
+        ``jax.distributed.initialize`` must run before JAX touches a backend.
+        """
+        from legoesm.driver.component_factory import create_icon_model
+
+        self._output_dir.mkdir(parents=True, exist_ok=True)
+        self.model = create_icon_model(self.config)
+        self.physics = None
+        self._carry_aux = {}
+        props = self.model.process_props
+        self._mpi_rank = props.rank
+        self._mpi_world_size = props.comm_size
+        self._write_run_manifest()
+        self._save_config()
+
+    def _icon_write_status(self, status: str) -> None:
+        if self._mpi_rank == 0:
+            (self._output_dir / "icon_status.txt").write_text(status + "\n")
+
+    def _icon_snapshot(self, step: int, day: float) -> str | None:
+        """This rank's owned prognostics and tracers; ``BLOWUP ...`` if any is not finite."""
+        fields = self.model.prognostics()
+        index = self.model.owned_global_index
+        cell_dim, edge_dim = self.model.cell_and_edge_dims
+        np.savez(
+            self._output_dir / f"icon_snapshot_step_{step:06d}_rank{self._mpi_rank}.npz",
+            gid_cell=index[cell_dim], gid_edge=index[edge_dim], _step=step, _day=day,
+            **{f"{name}_0": value for name, value in fields.items()},
+        )
+        bad = sorted(name for name, value in fields.items() if not np.isfinite(value).all())
+        return f"BLOWUP at day {day:.4f} (step {step}): non-finite {bad}" if bad else None
+
+    def _icon_final_state_digest(self) -> None:
+        """Digest of the GLOBAL final state, assembled by global index on rank 0, so 1-rank and
+        N-rank runs are comparable; never a partial rank-0 digest."""
+        fields = self.model.prognostics()
+        if self._mpi_world_size > 1:
+            from legoesm.atmosphere.dynamics.gcm import icon4py_jax_spmd
+
+            cell_dim, edge_dim = self.model.cell_and_edge_dims
+            index = self.model.owned_global_index
+            mine = {"gid_cell": index[cell_dim], "gid_edge": index[edge_dim], **fields}
+            try:
+                ranks = self.model.process_props.comm.gather(mine, root=0)
+            except Exception as exc:  # noqa: BLE001 - provenance, never fails a completed run
+                logger.warning("ICON lane: state_digest absent, the gather failed: %s", exc)
+                return
+            if self._mpi_rank != 0:
+                return
+            fields = icon4py_jax_spmd.assemble_owned(ranks)
+        self.state, self.tracers = fields, None
+        self._record_final_state_digest()
+
+    def _run_icon(self, start_step: int = 0, start_day: float | None = None) -> str:
+        """The ICON lane's time loop: icon4py's step, snapshots on the diagnostic cadence."""
+        cfg = self.config
+        if start_step:
+            raise ValueError("the ICON lane has no restart yet (no checkpoints)")
+        dt = float(cfg.dycore.dt)
+        n_steps = int(round(cfg.days * 86400.0 / dt))
+        from legoesm.driver.diagnostics import diagnostic_interval_steps
+
+        diag_interval = diagnostic_interval_steps(cfg.output.diag_days, dt, n_steps)
+        day0 = cfg.start_day if start_day is None else start_day
+        logger.info("ICON lane: %d steps of %.0f s on %d rank(s), snapshots every %d steps",
+                    n_steps, dt, self._mpi_world_size, diag_interval)
+        self._icon_write_status("RUNNING")
+        t0 = time.time()
+        for step in range(1, n_steps + 1):
+            try:
+                self.model.step()
+            except RuntimeError as error:
+                if "maximum vertical CFL" not in str(error):
+                    raise
+                status = f"BLOWUP at step {step}: {error}"
+                self._icon_write_status(status)
+                return status
+            day = day0 + step * dt / 86400.0
+            if step % diag_interval == 0 or step == n_steps:
+                blowup = self._icon_snapshot(step, day)
+                if blowup is not None:
+                    self._icon_write_status(blowup)
+                    return blowup
+        logger.info("ICON lane COMPLETED: %d steps in %.1f s", n_steps, time.time() - t0)
+        self._icon_final_state_digest()
+        self._icon_write_status("COMPLETED")
+        return "COMPLETED"
+
     def run(self, start_step: int = 0, start_day: float | None = None,
             compiled: bool = True, segment_callback=None,
             checkpoint_callback=None) -> str:
@@ -9932,6 +9978,8 @@ class ModelDriver:
         str
             Run status ("COMPLETED" or "BLOWUP at day ...").
         """
+        if self.config.dycore.discretization == "icon" and not self.config.dycore.column_lane:
+            return self._run_icon(start_step, start_day)
         if self._mpas_step_exported:
             raise RuntimeError(
                 "run(): this driver was consumed by export_mpas_step (its "
@@ -15982,6 +16030,9 @@ class ModelDriver:
                 self.state = self.model.step(
                     self.state, DT, physics_fn=_pfn, forcing=_forcing,
                     phys_state=_phys_state)
+                if self.config.dycore.discretization == "icon":
+                    # the diagnostics integrate with this step's column pressures
+                    self.diagnostics.vcoord = self.model.sigma_coord
                 if _PHASE_TIMERS:
                     jax.block_until_ready(self.state.T.data)
                     _phase_t["model.step"] += time.perf_counter() - _pt0
@@ -16418,10 +16469,14 @@ class ModelDriver:
                     from legoesm.diagnostics.column_integrals import (
                         column_water_vapor,
                     )
+                    # the model's coordinate is the current step's (per-column pressures on
+                    # the ICON lane, the same static coordinate on the others)
+                    _vc = (self._column_model().sigma_coord
+                           if self._column_model() is not None else self.sigma)
                     _cwv_field = column_water_vapor(
                         self.state.tracers["q_v"].data, p_s_data,
-                        self.sigma.dsigma,
-                        dp=self.sigma.layer_thickness_dp(p_s_data))
+                        getattr(_vc, "dsigma", None),
+                        dp=_vc.layer_thickness_dp(p_s_data))
 
                 _ni_max_mpi = float("nan")
                 if self._voronoi_layout is not None:

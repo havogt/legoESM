@@ -117,6 +117,8 @@ class GridConfig(NamedTuple):
     # stratospheric layers up to sigma_top (the raised-lid experiment).
     sigma_layout: str = "standard"
     use_duogrid: bool = False        # enable FV3 Duo-Grid halo (required for MPI multi-node)
+    # ICON grid file (grid_type="icon" only; required there, no default path)
+    grid_file: str | None = None
 
 
 # Canonical name for the SCVT Voronoi mesh + TRiSK discretization.
@@ -422,6 +424,12 @@ class DycoreConfig(NamedTuple):
     # Default ("q_v",) since 2026-10-15 (user decision after the 30/60-day pair
     # against the flux form); amip_production.yaml also pins it explicitly.
     mpas_vert4_log_form_tracers: tuple = ("q_v",)
+    # ICON lane (discretization="icon"): required there, set explicitly in the deck.
+    # icon_spmd: one SPMD program over all ranks (True) or host halo exchange
+    # between per-substep jitted steps (False). icon_finite_halo_padding: finite
+    # instead of NaN padding of unexchanged halo rows (True for gradient runs).
+    icon_spmd: bool | None = None
+    icon_finite_halo_padding: bool | None = None
 
 
 class EvaluationConfig(NamedTuple):
@@ -2174,6 +2182,10 @@ class ExperimentConfig(NamedTuple):
     # droplet size reset in the sedimentation fall speeds (prognostic droplet
     # number only); 0 = MG2's hard clip.  Range [0, 1], checked in validate_strict.
     morrison_mg2_drop_sed_reset_log_width: float = 0.01
+    # ICON lane settings (legoesm.atmosphere.dynamics.gcm.icon_config.IconConfig);
+    # None = the lane is not selected. validate_strict requires it exactly when
+    # dycore.discretization == "icon".
+    icon: Any = None
 
     def _liquid_partition_resolved(self) -> bool:
         """Is CLUBB's cloud-liquid exchange selected, by ANY route?
@@ -2229,6 +2241,16 @@ class ExperimentConfig(NamedTuple):
         """
         g = self.grid
         d = self.dycore
+        if d.discretization == "icon" or g.grid_type == "icon" or self.icon is not None:
+            if d.column_lane:
+                icon_errors = self._icon_column_lane_errors()
+            else:
+                icon_errors = self._icon_lane_errors()
+            if icon_errors:
+                raise ValueError(
+                    "Invalid ExperimentConfig (ICON lane):\n  " + "\n  ".join(icon_errors))
+            if not d.column_lane:
+                return
         errors: list[str] = []
         # The faithful IFS convection hands its detrained rain and snow
         # (PSNDE) to the host's rain and snow species (user 2026-10-28, R12):
@@ -2438,11 +2460,11 @@ class ExperimentConfig(NamedTuple):
                           f"got {d.corner_fill!r}")
         if d.column_lane:
             _native_grid = {"latlon_cgrid": "latlon", "spectral": "gaussian"}
-            if d.discretization not in ("fv3_duo", *_native_grid):
+            if d.discretization not in ("fv3_duo", "icon", *_native_grid):
                 errors.append(
                     "dycore.column_lane: no column adapter for "
                     f"dycore.discretization={d.discretization!r} "
-                    "(fv3_duo, latlon_cgrid, spectral)")
+                    "(fv3_duo, icon, latlon_cgrid, spectral)")
             if d.discretization in _native_grid:
                 _ng = _native_grid[d.discretization]
                 if (g.grid_type != _ng or d.model_type != "hydrostatic"):
@@ -4947,7 +4969,15 @@ class ExperimentConfig(NamedTuple):
                 f"checkpoint_format must be one of {_valid_checkpoint_format}, "
                 f"got {self.output.checkpoint_format!r}"
             )
-        _valid_ic = ("default", "standard", "era5")
+        _valid_ic = ("default", "standard", "era5", "dcmip2016_baroclinic_wave")
+        if d.discretization == "icon":
+            # the ICON lanes; their own checks ran in _icon_*_errors
+            _valid_ic = ("icon_jablonowski_williamson", "dcmip2016_baroclinic_wave")
+        elif self.ic == "dcmip2016_baroclinic_wave" and (
+                self.grid.grid_type != "mpas" or self.topography != "flat"):
+            errors.append("ic='dcmip2016_baroclinic_wave' is built on the MPAS lane over flat "
+                          f"topography, got grid_type={self.grid.grid_type!r}, "
+                          f"topography={self.topography!r}")
         if self.ic not in _valid_ic:
             errors.append(f"ic must be one of {_valid_ic}, got {self.ic!r}")
         if self.ic == "era5" and not self.ic_path:
@@ -5078,6 +5108,151 @@ class ExperimentConfig(NamedTuple):
             raise ValueError(
                 "Invalid ExperimentConfig:\n  " + "\n  ".join(errors)
             )
+
+    def _icon_lane_errors(self) -> list[str]:
+        """The ICON lane's own admission rules; every other field is held to its default by
+        the factory's default-deny wall."""
+        g, d, o = self.grid, self.dycore, self.output
+        errors: list[str] = []
+        if (d.discretization, g.grid_type, d.model_type) != ("icon", "icon", "nonhydrostatic"):
+            errors.append(
+                "the ICON lane is dycore.discretization='icon' with grid.grid_type='icon' and "
+                f"dycore.model_type='nonhydrostatic'; got {d.discretization!r}, "
+                f"{g.grid_type!r}, {d.model_type!r}")
+        if self.icon is None:
+            errors.append("ExperimentConfig.icon is required on the ICON lane")
+        if not g.grid_file:
+            errors.append("grid.grid_file is required on the ICON lane")
+        for name in ("icon_spmd", "icon_finite_halo_padding"):
+            if not isinstance(getattr(d, name), bool):
+                errors.append(f"dycore.{name} must be set explicitly (true or false)")
+        if d.column_lane:
+            errors.append("dycore.column_lane: the ICON lane is a closed lane")
+        if self.precision not in ("fp64", "float64"):
+            errors.append(f"precision={self.precision!r}: the ICON lane runs fp64 only")
+        families = {"microphysics": "icon_muphys", "turbulence": "icon_tmx",
+                    "surface_bulk_scheme": "icon_fixed_heat_fluxes"}
+        families = {**families, "radiation": "rrtmgp"}
+        for key in ("cloud_scheme", "convection", "gravity_wave_drag",
+                    "physics_parameterization", *families):
+            value = getattr(self, key)
+            allowed = ("none", families[key]) if key in families else ("none",)
+            if value not in allowed:
+                errors.append(f"{key}={value!r}: the ICON lane takes {allowed} only "
+                              "(set it explicitly)")
+        if self.icon is not None:
+            for key, block in (("microphysics", "muphys"), ("turbulence", "tmx"),
+                               ("surface_bulk_scheme", "surface"), ("radiation", "radiation")):
+                if (getattr(self, key) == families[key]) != (getattr(self.icon, block) is not None):
+                    errors.append(f"{key}={getattr(self, key)!r} and icon.{block} disagree: "
+                                  f"the block is given exactly when {key}={families[key]!r}")
+            errors += self._icon_land_errors()
+            errors += self._icon_radiation_errors()
+            dyc = self.icon.dycore
+            if dyc.divdamp_order == "combined" and dyc.apply_extra_second_order_divdamp:
+                errors.append("icon.dycore: divdamp_order='combined' with "
+                              "apply_extra_second_order_divdamp=true is refused by icon4py")
+        if self.ic != "icon_jablonowski_williamson":
+            errors.append(f"ic={self.ic!r}: the ICON lane has 'icon_jablonowski_williamson'")
+        if self.topography not in ("flat", "icon_jablonowski_williamson"):
+            errors.append(f"topography={self.topography!r}: the ICON lane has 'flat' and "
+                          "'icon_jablonowski_williamson'")
+        dt = float(d.dt)
+        if dt <= 0 or dt != round(dt):
+            errors.append(f"dycore.dt={d.dt!r}: the ICON lane needs a whole number of seconds")
+        elif (self.days * 86400.0 / dt) != round(self.days * 86400.0 / dt):
+            errors.append(f"days={self.days!r} is not a whole number of {dt:g} s steps")
+        if not o.output_dir:
+            errors.append("output.output_dir is required on the ICON lane")
+        if o.checkpoint_days:
+            errors.append("output.checkpoint_days: the ICON lane writes no checkpoints yet")
+        return errors
+
+    def _icon_column_lane_errors(self) -> list[str]:
+        """The ICON column lane: icon4py's dynamics, legoESM's column physics. Its own
+        settings here; the generic column-lane checks follow in validate_strict."""
+        d, g = self.dycore, self.grid
+        errors = []
+        if (d.discretization, g.grid_type, d.model_type) != ("icon", "icon", "nonhydrostatic"):
+            errors.append("the ICON column lane needs discretization='icon', grid_type='icon' "
+                          "and model_type='nonhydrostatic'")
+        if self.icon is None:
+            errors.append("ExperimentConfig.icon is required on the ICON lane")
+            return errors
+        if not g.grid_file:
+            errors.append("grid.grid_file is required on the ICON lane")
+        for name in ("icon_spmd", "icon_finite_halo_padding"):
+            if not isinstance(getattr(d, name), bool):
+                errors.append(f"dycore.{name} must be set explicitly (true or false)")
+        if self.precision != "fp64":
+            errors.append(f"precision={self.precision!r}: the ICON lane runs fp64 only")
+        if self.distributed or self.ensemble_size != 1:
+            errors.append("the ICON column lane runs on one device so far")
+        for block in ("muphys", "tmx", "surface", "land", "radiation"):
+            if getattr(self.icon, block) is not None:
+                errors.append(f"icon.{block}: the ICON column lane takes its physics from "
+                              "legoESM, so the block must be null")
+        for key in ("microphysics", "turbulence", "surface_bulk_scheme", "radiation"):
+            if str(getattr(self, key)).startswith("icon_"):
+                errors.append(f"{key}={getattr(self, key)!r}: an ICON family; the ICON column "
+                              "lane runs legoESM's schemes")
+        if self.physics_update_steps != 1:
+            errors.append(f"physics_update_steps={self.physics_update_steps!r}: the ICON column "
+                          "lane applies the physics once per ICON time step (1)")
+        if self.ic not in ("icon_jablonowski_williamson", "dcmip2016_baroclinic_wave"):
+            errors.append(f"ic={self.ic!r}: the ICON column lane has "
+                          "'icon_jablonowski_williamson' and 'dcmip2016_baroclinic_wave'")
+        if self.topography != "flat":
+            errors.append(f"topography={self.topography!r}: the ICON column lane is flat so far")
+        if d.dt != int(d.dt):
+            errors.append(f"dycore.dt={d.dt!r}: the ICON lane needs a whole number of seconds")
+        elif (self.days * 86400.0) % d.dt:
+            errors.append(f"days={self.days!r} is not a whole number of {d.dt:g} s steps")
+        if self.output.checkpoint_days:
+            errors.append("output.checkpoint_days: the ICON lane writes no checkpoints yet")
+        if self.output.budget_ledger:
+            errors.append("output.budget_ledger: the ICON dycore publishes no per-step ledger")
+        if self.output.cmip_output:
+            errors.append("output.cmip_output: no CMOR output on the ICON column lane yet")
+        if self.held_suarez_forcing:
+            errors.append("held_suarez_forcing: legoESM's Held-Suarez forcing is on sigma "
+                          "levels; not on the ICON column lane")
+        return errors
+
+    def _icon_radiation_errors(self) -> list[str]:
+        rad = self.icon.radiation
+        if rad is None:
+            return []
+        errors = []
+        if None in (self.icon.muphys, self.icon.tmx, self.icon.surface):
+            errors.append("icon.radiation needs icon.muphys, icon.tmx and icon.surface: it is "
+                          "one more physics group of the per-group step")
+        if rad.ozone_source not in ("standard", "analytical", "mls", "none"):
+            errors.append(f"icon.radiation.ozone_source={rad.ozone_source!r}: the ICON lane "
+                          "takes an inline profile (standard, analytical, mls, none)")
+        return errors
+
+    def _icon_land_errors(self) -> list[str]:
+        land = self.icon.land
+        if land is None:
+            return []
+        errors = []
+        if None in (self.icon.muphys, self.icon.tmx, self.icon.surface):
+            errors.append("icon.land needs icon.muphys, icon.tmx and icon.surface: legoESM land "
+                          "takes muphys's precipitation, and the cells off the patch keep ICON's "
+                          "own surface")
+        if not (-90.0 <= land.patch_lat_min_deg <= land.patch_lat_max_deg <= 90.0):
+            errors.append("icon.land: need -90 <= patch_lat_min_deg <= patch_lat_max_deg <= 90")
+        if not (0.0 <= land.patch_lon_min_deg <= land.patch_lon_max_deg <= 360.0):
+            errors.append("icon.land: need 0 <= patch_lon_min_deg <= patch_lon_max_deg <= 360")
+        if not 0.0 <= land.bucket_init_frac <= 1.0:
+            errors.append("icon.land.bucket_init_frac must be in [0, 1]")
+        if not land.wind_speed_min_m_s > 0.0:
+            errors.append("icon.land.wind_speed_min_m_s must be positive")
+        if land.slab is not None and land.slab.carbon.scheme != "none":
+            errors.append(f"icon.land.slab.carbon.scheme={land.slab.carbon.scheme!r}: the ICON "
+                          "lane passes the land no CO2 or day of year (none only)")
+        return errors
 
     def validate(self) -> list[str]:
         """Check for suspicious parameter combinations.
@@ -5571,6 +5746,111 @@ from legoesm.driver.run_config_yaml import (  # noqa: E402
     RENAMED_CONFIG_KEYS, migrate_renamed_keys)
 
 
+def _slab_land_to_dict(cfg) -> dict:
+    from legoesm.land.surface_scheme import SimpleSEBConfig
+
+    out = {}
+    for k, v in cfg._asdict().items():
+        if k == "surface_scheme":
+            if not isinstance(v, SimpleSEBConfig):
+                raise ValueError(f"icon.land.slab.surface_scheme: {type(v).__name__} "
+                                 "is not supported on the ICON lane (simple_seb only)")
+            out[k] = {"simple_seb": v._asdict()}
+        else:
+            out[k] = _slab_land_to_dict(v) if hasattr(v, "_asdict") else v
+    return out
+
+
+def _icon_config_to_dict(icon) -> dict | None:
+    if icon is None:
+        return None
+    out = {block: (None if sub is None else sub._asdict())
+           for block, sub in icon._asdict().items()}
+    if icon.land is not None:
+        out["land"]["slab"] = _slab_land_to_dict(icon.land.slab)
+    return out
+
+
+def _strict_namedtuple(cls, d, path: str, problems: list, *, strict: bool):
+    """``cls`` from ``d`` with every field given: nested NamedTuple fields recurse, a field
+    whose default is None must be null, and a scalar must have its default's type."""
+    from legoesm.land.config import LandConfig
+    from legoesm.land.surface_scheme import SimpleSEBConfig
+
+    if not isinstance(d, dict):
+        problems.append(f"{path} (not a mapping)")
+        return None
+    n_problems = len(problems)
+    missing = [k for k in cls._fields if k not in d]
+    problems += [f"{path}.{k} (missing)" for k in missing]
+    if strict:
+        problems += [f"{path}.{k}" for k in d if k not in cls._fields]
+    if missing:
+        return None
+    values = {}
+    for k in cls._fields:
+        v, default, where = d[k], cls._field_defaults.get(k), f"{path}.{k}"
+        if cls is LandConfig and k == "surface_scheme":
+            if not isinstance(v, dict) or list(v) != ["simple_seb"]:
+                problems.append(f"{where} (only {{simple_seb: {{}}}} on the ICON lane)")
+                continue
+            values[k] = _strict_namedtuple(SimpleSEBConfig, v["simple_seb"], f"{where}.simple_seb",
+                                           problems, strict=strict)
+        elif hasattr(default, "_asdict"):
+            values[k] = _strict_namedtuple(type(default), v, where, problems, strict=strict)
+        elif default is None:
+            if v is not None:
+                problems.append(f"{where} (only null is supported on the ICON lane)")
+            values[k] = None
+        elif type(v) is not type(default):
+            problems.append(f"{where} ({type(v).__name__}, expected {type(default).__name__})")
+        else:
+            values[k] = v
+    return cls(**values) if len(problems) == n_problems else None
+
+
+def _icon_config_from_dict(d: dict | None, *, strict: bool):
+    """The ``icon`` block of a deck: every field of every given block is required."""
+    if d is None:
+        return None
+    from legoesm.atmosphere.dynamics.gcm import icon_config
+
+    block_types = {f: t for f, t in zip(icon_config.IconConfig._fields, (
+        icon_config.IconDycoreConfig, icon_config.IconVerticalConfig,
+        icon_config.IconJWConfig, icon_config.IconDiffusionConfig,
+        icon_config.IconTracerAdvectionConfig, icon_config.IconMuphysConfig,
+        icon_config.IconTmxConfig, icon_config.IconSurfaceConfig,
+        icon_config.IconLandConfig, icon_config.IconRadiationConfig), strict=True)}
+    problems = []
+    if strict:
+        problems += [f"icon.{k}" for k in d if k not in block_types]
+    blocks = {}
+    for name, cls in block_types.items():
+        if name not in d:
+            problems.append(f"icon.{name} (missing; null when the family is off)")
+            continue
+        sub = d[name]
+        if sub is None:
+            blocks[name] = None
+            continue
+        missing = [k for k in cls._fields if k not in sub]
+        problems += [f"icon.{name}.{k} (missing)" for k in missing]
+        if strict:
+            problems += [f"icon.{name}.{k}" for k in sub if k not in cls._fields]
+        if not missing:
+            values = {k: sub[k] for k in cls._fields}
+            if cls is icon_config.IconLandConfig:
+                from legoesm.land.config import LandConfig
+
+                values["slab"] = _strict_namedtuple(LandConfig, sub["slab"], "icon.land.slab",
+                                                    problems, strict=strict)
+            blocks[name] = cls(**values)
+    if problems:
+        raise ValueError("icon block: " + ", ".join(problems)
+                         + ". The ICON lane has no defaults: every setting is explicit.")
+    return icon_config.IconConfig(**blocks)
+
+
 def experiment_config_to_dict(config: ExperimentConfig) -> dict:
     """Serialize ExperimentConfig to a JSON-safe dict.
 
@@ -5594,6 +5874,7 @@ def experiment_config_to_dict(config: ExperimentConfig) -> dict:
             if hasattr(sub_d.get('evaluation'), '_asdict'):
                 sub_d['evaluation'] = sub_d['evaluation']._asdict()
             d[key] = sub_d
+    d["icon"] = _icon_config_to_dict(config.icon)
     return d
 
 
@@ -5657,6 +5938,8 @@ def experiment_config_from_dict(d: dict, *, strict: bool = False) -> ExperimentC
     filtered = _lists_to_tuples(
         ExperimentConfig, {k: v for k, v in d.items() if k in known})
     filtered.update(sub_values)
+    if "icon" in filtered:
+        filtered["icon"] = _icon_config_from_dict(filtered["icon"], strict=strict)
 
     # Legacy migration: ``morrison_dep_coeff`` was declared 1e-8 (1e5 OFF the
     # real MorrisonConfig.dep_coeff=1e-3) while UNWIRED, so every serialized

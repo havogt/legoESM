@@ -118,6 +118,11 @@ dev = [
     "hatchling",
 ]
 docs = ["sphinx", "myst-parser", "furo"]
+icon = [
+    "icon4py-driver; python_version >= '3.12'",
+    "icon4py-common[jax-cuda13]; python_version >= '3.12'",
+]
+icon-mpi = ["icon4py-common[distributed]; python_version >= '3.12'"]
 all = [
     "legoesm[ml,mesh,viz,data,dev,docs,wizard]",
 ]
@@ -157,6 +162,12 @@ members = ["packages/*"]
 # Every inter-member dependency resolves to the in-tree workspace member (never
 # PyPI).  All members must be listed here, or uv would try to fetch e.g.
 # legoesm-atmosphere~=1.0.0 from an index that does not publish it yet.
+[tool.uv]
+# icon4py pins gt4py itself; gt4py is not a direct dependency, so a [tool.uv.sources] entry alone is ignored.
+override-dependencies = [
+    "gt4py[cuda13,jax] @ git+https://github.com/grAItools/gt4py@a352ee337fe6a0670bacdd6fa4c638bc4e4a692b ; python_version >= '3.12'",
+]
+
 [tool.uv.sources]
 legoesm-core = { workspace = true }
 legoesm-atmosphere = { workspace = true }
@@ -166,6 +177,9 @@ legoesm-ice = { workspace = true }
 legoesm-coupler = { workspace = true }
 legoesm-ml = { workspace = true }
 legoesm-tools = { workspace = true }
+icon4py-driver = { git = "https://github.com/grAItools/icon4py", rev = "65059d93affb5c6143d4a49e3a71aff3a178cf34", subdirectory = "model/driver" }
+icon4py-common = { git = "https://github.com/grAItools/icon4py", rev = "65059d93affb5c6143d4a49e3a71aff3a178cf34", subdirectory = "model/common" }
+gt4py = { git = "https://github.com/grAItools/gt4py", rev = "a352ee337fe6a0670bacdd6fa4c638bc4e4a692b" }
 
 [tool.ruff]
 line-length = 100
@@ -226,6 +240,8 @@ select = ["E", "F", "I", "N", "W", "UP"]
 # snake_case; same rationale as the clubb modules.
 "packages/atmosphere/legoesm/atmosphere/dynamics/column_les_diagnosis.py" = ["N803", "N806", "N815"]
 "packages/atmosphere/legoesm/atmosphere/dynamics/column_les.py" = ["N803", "N806", "N815"]
+# ICON lane settings: legoESM unit suffixes (_K, _Pa, _K_m_s) on config fields.
+"packages/atmosphere/legoesm/atmosphere/dynamics/gcm/icon_config.py" = ["N815"]
 # LES-suite case registry (docs/atmosphere/les_suite): case-definition dataclass
 # fields and generator args carry CLAUDE.md-mandated unit suffixes on kinematic
 # fluxes (surface_theta_flux_K_m_s [K m/s], fluxes_K_m_s) whose Kelvin "K" reads as
